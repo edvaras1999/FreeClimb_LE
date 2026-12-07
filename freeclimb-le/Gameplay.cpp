@@ -236,6 +236,12 @@ namespace
 	float			g_rest[99 * 10], g_buf[99 * 10];
 	bool			g_restOk = false;
 	float			g_pose[99 * 10];
+	// Protótipo privado: reprodução de um clip MISL convertido para poses locais do esqueleto LE.
+	std::vector<float> g_mislTestFrames;
+	unsigned		g_mislTestFrameCount = 0;
+	float			g_mislTestRate = 0.0f;
+	volatile LONG	g_mislTestPlaying = 0;
+	DWORD			g_mislTestStart = 0;
 	float			g_runBlend = 0.0f;			// 0 = a trepar, 1 = a correr (mistura das velocidades)
 	bool			g_runReset = true;			// primeiro quadro de uma corrida: a orientacao do corpo parte da desejada
 	int				g_lastRunMotion = 20;		// ultima direcao de corrida (para o runCatch)
@@ -288,6 +294,96 @@ namespace
 	{
 		SceneHooksSetPose(false, NULL, 0, 0.0f);
 		ReleasePlayerPhysics();			// todos os caminhos que saem do 'agarrado' passam por aqui: a fisica volta sempre
+	}
+
+	bool LoadMISLTestClip()
+	{
+		const char * const path = "Data\\SKSE\\Plugins\\FreeClimb\\MISLTest.fcp";
+		FILE * file = fopen(path, "rb");
+		if(!file) { _MESSAGE("MISL test: %s not found; private playback disabled", path); return false; }
+
+		unsigned char header[16] = { 0 };
+		if(fread(header, 1, sizeof(header), file) != sizeof(header) || memcmp(header, "FCP1", 4) != 0)
+		{
+			fclose(file); _MESSAGE("MISL test: invalid FCP1 header"); return false;
+		}
+		unsigned frames = 0, bones = 0;
+		memcpy(&frames, header + 4, 4); memcpy(&bones, header + 8, 4); memcpy(&g_mislTestRate, header + 12, 4);
+		if(frames < 2 || frames > 1800 || bones != 99 || !(g_mislTestRate >= 1.0f && g_mislTestRate <= 120.0f))
+		{
+			fclose(file); _MESSAGE("MISL test: unsupported clip dimensions/rate (%u frames, %u bones, %.3f fps)", frames, bones, g_mislTestRate); return false;
+		}
+		const size_t valueCount = (size_t)frames * 99 * 10;
+		std::vector<float> data;
+		try { data.resize(valueCount); } catch(...) { fclose(file); _MESSAGE("MISL test: not enough memory"); return false; }
+		const bool readOk = fread(data.data(), sizeof(float), valueCount, file) == valueCount && fgetc(file) == EOF;
+		fclose(file);
+		if(!readOk) { _MESSAGE("MISL test: incomplete or oversized clip data"); return false; }
+		for(unsigned frame = 0; frame < frames; ++frame)
+		{
+			for(unsigned bone = 0; bone < 99; ++bone)
+			{
+				const float * t = &data[((size_t)frame * 99 + bone) * 10];
+				for(int i = 0; i < 10; ++i) if(!(t[i] == t[i]) || t[i] > 1000000.0f || t[i] < -1000000.0f)
+					{ _MESSAGE("MISL test: invalid transform at frame %u, bone %u", frame, bone); return false; }
+				const float q = sqrtf(t[3]*t[3] + t[4]*t[4] + t[5]*t[5] + t[6]*t[6]);
+				if(!(q > 0.9f && q < 1.1f)) { _MESSAGE("MISL test: invalid quaternion at frame %u, bone %u", frame, bone); return false; }
+			}
+		}
+		g_mislTestFrames.swap(data);
+		g_mislTestFrameCount = frames;
+		_MESSAGE("MISL test: loaded %u frames x 99 bones at %.3f fps from %s", frames, g_mislTestRate, path);
+		return true;
+	}
+
+	bool ToggleMISLTestPlayback()
+	{
+		if(InterlockedCompareExchange(&g_mislTestPlaying, 0, 0))
+		{
+			InterlockedExchange(&g_mislTestPlaying, 0);
+			SceneHooksSetPose(false, NULL, 0, 0.0f);
+			_MESSAGE("MISL test: stopped; game animation resumed");
+			return true;
+		}
+		if(g_state != kIdle || g_mislTestFrames.empty() || g_mislTestFrameCount < 2)
+		{
+			_MESSAGE("MISL test: cannot start (clip missing, or FreeClimb is currently active)");
+			return false;
+		}
+		if(!SceneHooksRefreshTarget()) { _MESSAGE("MISL test: player skeleton not ready; try again after loading a save"); return false; }
+		g_mislTestStart = GetTickCount();
+		InterlockedExchange(&g_mislTestPlaying, 1);
+		_MESSAGE("MISL test: playing private converted clip; press Sprint+Jump to stop");
+		return true;
+	}
+
+	void TickMISLTestPlayback()
+	{
+		const float position = (float)(GetTickCount() - g_mislTestStart) * 0.001f * g_mislTestRate;
+		if(position >= (float)(g_mislTestFrameCount - 1))
+		{
+			InterlockedExchange(&g_mislTestPlaying, 0);
+			SceneHooksSetPose(false, NULL, 0, 0.0f);
+			_MESSAGE("MISL test: clip finished; game animation resumed");
+			return;
+		}
+		const unsigned a = (unsigned)position, b = a + 1;
+		const float t = position - (float)a;
+		const float * pa = g_mislTestFrames.data() + (size_t)a * 990;
+		const float * pb = g_mislTestFrames.data() + (size_t)b * 990;
+		for(int bone = 0; bone < 99; ++bone)
+		{
+			const int at = bone * 10;
+			for(int k = 0; k < 3; ++k) g_pose[at + k] = pa[at + k] + (pb[at + k] - pa[at + k]) * t;
+			float dot = 0.0f;
+			for(int k = 0; k < 4; ++k) dot += pa[at + 3 + k] * pb[at + 3 + k];
+			const float sign = dot < 0.0f ? -1.0f : 1.0f;
+			float norm = 0.0f;
+			for(int k = 0; k < 4; ++k) { const float q = pa[at + 3 + k] + (sign * pb[at + 3 + k] - pa[at + 3 + k]) * t; g_pose[at + 3 + k] = q; norm += q * q; }
+			norm = sqrtf(norm); if(norm > 0.0001f) for(int k = 0; k < 4; ++k) g_pose[at + 3 + k] /= norm;
+			for(int k = 7; k < 10; ++k) g_pose[at + k] = pa[at + k] + (pb[at + k] - pa[at + k]) * t;
+		}
+		SceneHooksSetPose(true, g_pose, 0x4D49534C, 0.0f);
 	}
 
 	struct InputState { volatile LONG forward, back, left, right, sprint, jumpEdge, sneakEdge; volatile float ax, ay; };
@@ -1311,6 +1407,7 @@ namespace
 	// A cada atualizacao do esqueleto do jogador (thread de trabalho do jogo).
 	void OnTick()
 	{
+		if(InterlockedCompareExchange(&g_mislTestPlaying, 0, 0)) { TickMISLTestPlayback(); return; }
 		if(g_state == kIdle)
 		{
 			// a animacao de largar (drop / backFlipOut) acaba sozinha
@@ -1868,6 +1965,7 @@ namespace
 			if(g_state != kIdle) return;										// agarrado: o salto e tratado como "soltar"
 			const float value = *(float *)&event->flags;
 			const bool isDown = (value != 0.0f) && (event->timer == 0.0f);
+			if(isDown && g_in.sprint) { ToggleMISLTestPlayback(); return; }
 			if(isDown && TryStartFromJump()) return;							// a pressao foi "consumida": nao ha salto
 		}
 		g_origJumpButton(handler, event, data);
@@ -1929,6 +2027,7 @@ namespace
 void InstallGameplay()
 {
 	memset((void *)&g_in, 0, sizeof(g_in));
+	LoadMISLTestClip();
 
 	PatchSlot(kJumpHandler,		kSlot_CanProcess,	(void *)&Hook_JumpCanProcess,	&g_origJumpCan);
 	PatchSlot(kMovementHandler,	kSlot_CanProcess,	(void *)&Hook_MoveCanProcess,	&g_origMoveCan);
@@ -1941,7 +2040,7 @@ void InstallGameplay()
 		HANDLE wd = CreateThread(NULL, 0, WatchdogThread, NULL, 0, NULL);
 		if(wd) CloseHandle(wd);
 	}
-	_MESSAGE("gameplay: installed - press JUMP facing a wall to cling to it");
+	_MESSAGE("gameplay: installed - press JUMP facing a wall to cling; private MISL preview uses SPRINT+JUMP");
 }
 
 void RegisterGameplayInput()
