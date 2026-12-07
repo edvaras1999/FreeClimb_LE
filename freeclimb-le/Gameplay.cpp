@@ -353,20 +353,15 @@ namespace
 		if(!SceneHooksRefreshTarget()) { _MESSAGE("MISL test: player skeleton not ready; try again after loading a save"); return false; }
 		g_mislTestStart = GetTickCount();
 		InterlockedExchange(&g_mislTestPlaying, 1);
-		_MESSAGE("MISL test: playing private converted clip; press Sprint+Jump to stop");
+		_MESSAGE("MISL test: looping private converted clip; press Sprint+Jump to stop");
 		return true;
 	}
 
 	void TickMISLTestPlayback()
 	{
-		const float position = (float)(GetTickCount() - g_mislTestStart) * 0.001f * g_mislTestRate;
-		if(position >= (float)(g_mislTestFrameCount - 1))
-		{
-			InterlockedExchange(&g_mislTestPlaying, 0);
-			SceneHooksSetPose(false, NULL, 0, 0.0f);
-			_MESSAGE("MISL test: clip finished; game animation resumed");
-			return;
-		}
+		const float cycleFrames = (float)(g_mislTestFrameCount - 1); // o ultimo sample fecha o ciclo (loop_range inclusivo)
+		float position = fmodf((float)(GetTickCount() - g_mislTestStart) * 0.001f * g_mislTestRate, cycleFrames);
+		if(position < 0.0f) position += cycleFrames;
 		const unsigned a = (unsigned)position, b = a + 1;
 		const float t = position - (float)a;
 		const float * pa = g_mislTestFrames.data() + (size_t)a * 990;
